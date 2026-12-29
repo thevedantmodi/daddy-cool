@@ -1,0 +1,336 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = ["mlx-vlm==0.8.6", "pypdf", "rich"]
+# ///
+"""Chat with a local model in the terminal.
+
+  daddycool                          interactive chat
+  daddycool "question"               one answer, then exit
+  daddycool -f notes.pdf "question"  include files or images
+  cat log.txt | daddycool "explain"  include piped text
+"""
+import argparse
+import os
+import re
+import shlex
+import sys
+import time
+import warnings
+from pathlib import Path
+
+# The model is already downloaded; never touch the network.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+warnings.filterwarnings("ignore", message="At least one mel filter")
+
+MODEL = os.environ.get(
+    "DADDYCOOL_MODEL", "mlx-community/gemma-4-26B-A4B-it-heretic-4bit"
+)
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+HELP = """/file <path>...  attach text, code, PDFs or images to your next message
+/max <number>    limit reply length in tokens, from now on
+/clear           start a new chat
+/exit            quit (or Ctrl-D)
+\"\"\"              start and end a multi-line message
+Ctrl-C           stop a reply"""
+
+
+def note(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def animate(label):
+    """Show the label with moving dots until stopped, then erase it."""
+    from rich.console import Console
+    from rich.live import Live
+    from rich.text import Text
+
+    def frame():
+        return Text(label + "." * (int(time.monotonic() * 3) % 4), style="dim")
+
+    console = Console(stderr=True)
+    live = Live(
+        console=console, get_renderable=frame, transient=True, refresh_per_second=8
+    )
+    if console.is_terminal:
+        live.start()
+    return live
+
+
+class PlainOutput:
+    """Print the reply exactly as the model writes it."""
+
+    def __enter__(self):
+        self.waiting = animate("Thinking")
+        return self
+
+    def __exit__(self, *_):
+        self.waiting.stop()
+        print(flush=True)
+
+    def write(self, text):
+        self.waiting.stop()
+        print(text, end="", flush=True)
+
+
+class MarkdownOutput:
+    """Render the reply as markdown while it streams.
+
+    Finished blocks are printed for good; only the block still being written
+    is redrawn, so replies longer than the screen scroll normally.
+    """
+
+    def __init__(self):
+        from rich.console import Console
+        from rich.live import Live
+
+        self.console = Console()
+        self.live = Live(
+            console=self.console, transient=True, auto_refresh=False
+        )
+        self.tail = ""
+
+    def __enter__(self):
+        self.console.print()
+        self.waiting = animate("Thinking")
+        return self
+
+    def __exit__(self, *_):
+        self.waiting.stop()
+        if self.live.is_started:
+            self.live.update("")
+            self.live.stop()
+        if self.tail.strip():
+            self.console.print(self.render(self.tail))
+
+    def render(self, text, max_lines=None):
+        from rich.markdown import Markdown
+        from rich.segment import Segment, Segments
+
+        markdown = Markdown(text, code_theme="ansi_dark")
+        lines = self.console.render_lines(markdown, pad=False)
+
+        def is_blank(line):
+            return not "".join(part.text for part in line).strip()
+
+        while lines and is_blank(lines[0]):
+            lines.pop(0)
+        while lines and is_blank(lines[-1]):
+            lines.pop()
+        if max_lines:
+            lines = lines[-max_lines:]
+        return Segments([part for line in lines for part in (*line, Segment.line())])
+
+    def write(self, text):
+        if not self.live.is_started:
+            self.waiting.stop()
+            self.live.start()
+        self.tail += text
+        done, self.tail = split_blocks(self.tail)
+        if done.strip():
+            self.console.print(self.render(done))
+            self.console.print()
+        # Show at most one screenful of the unfinished block.
+        room = max(self.console.height - 2, 1)
+        self.live.update(self.render(self.tail, room), refresh=True)
+
+
+def split_blocks(text):
+    """Split text after its last finished markdown block.
+
+    A block ends at a blank line outside a code fence, once the next line has
+    started without indentation (indented lines still belong to a list item).
+    """
+    fence, cut, position, blank = "", 0, 0, False
+    for line in text.splitlines(keepends=True):
+        if not fence and blank and line.strip() and not line[0].isspace():
+            cut = position
+        marker = re.match(r"\s*(`{3,}|~{3,})(.*)", line)
+        if marker and not fence:
+            fence = marker[1]
+        elif marker and marker[1].startswith(fence) and not marker[2].strip():
+            fence = ""
+        blank = not line.strip()
+        position += len(line)
+    return text[:cut], text[cut:]
+
+
+class Chat:
+    def __init__(self, max_tokens, temperature, output):
+        self.output = output
+        loading = animate("Loading model")
+        try:
+            from mlx_vlm import load, stream_generate
+            from mlx_vlm.generate import PromptCacheState
+
+            self.stream_generate = stream_generate
+            self.new_cache = PromptCacheState
+            self.model, self.processor = load(MODEL)
+        finally:
+            loading.stop()
+        self.options = {"max_tokens": max_tokens, "temperature": temperature}
+        self.clear()
+
+    def clear(self):
+        self.messages, self.images = [], []
+        self.pending_text, self.pending_images = [], []
+        self.cache = self.new_cache()
+
+    def attach(self, name):
+        path = Path(name).expanduser()
+        if path.suffix.lower() in IMAGES:
+            if not path.is_file():
+                raise FileNotFoundError(f"No such file: {path}")
+            self.pending_images.append(str(path))
+            return
+        if path.suffix.lower() == ".pdf":
+            from pypdf import PdfReader
+
+            text = "\n\n".join(p.extract_text() or "" for p in PdfReader(path).pages)
+            if not text.strip():
+                raise ValueError(f"No text in {path} (scanned PDF?)")
+        else:
+            text = path.read_text()
+        self.attach_text(path.name, text)
+
+    def attach_text(self, name, text):
+        self.pending_text.append(f'<file name="{name}">\n{text}\n</file>')
+
+    def ask(self, question):
+        text = "\n\n".join([*self.pending_text, question])
+        content = [{"type": "image"} for _ in self.pending_images]
+        content.append({"type": "text", "text": text})
+        messages = [*self.messages, {"role": "user", "content": content}]
+        images = [*self.images, *self.pending_images]
+        prompt = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+
+        reply, finish = "", None
+        try:
+            with self.output() as output:
+                for chunk in self.stream_generate(
+                    self.model,
+                    self.processor,
+                    prompt,
+                    image=images or None,
+                    prompt_cache_state=self.cache,
+                    **self.options,
+                ):
+                    reply += chunk.text
+                    finish = getattr(chunk, "finish_reason", None)
+                    output.write(chunk.text)
+        except KeyboardInterrupt:
+            # An interrupted cache may not match the history, so rebuild it.
+            self.cache = self.new_cache()
+            note("[stopped]")
+        if finish == "length":
+            note(f"[cut off at the {self.options['max_tokens']} token limit]")
+
+        if reply:
+            answer = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+            self.messages = [*messages, answer]
+            self.images = images
+            self.pending_text, self.pending_images = [], []
+
+
+def read_message():
+    line = input("\n> ")
+    if not line.startswith('"""'):
+        return line.strip()
+    lines = [line[3:]]
+    while not lines[-1].rstrip().endswith('"""'):
+        lines.append(input("... "))
+    lines[-1] = lines[-1].rstrip()[:-3]
+    return "\n".join(lines).strip()
+
+
+def interactive(chat):
+    import readline  # noqa: F401  (line editing and history)
+
+    note(HELP)
+    while True:
+        try:
+            message = read_message()
+        except KeyboardInterrupt:
+            print()
+            continue
+        except EOFError:
+            print()
+            return
+        command, _, rest = message.partition(" ")
+        try:
+            if not message:
+                continue
+            elif command in ("/exit", "/quit"):
+                return
+            elif command == "/clear":
+                chat.clear()
+                note("New chat.")
+            elif command == "/help":
+                note(HELP)
+            elif command == "/max":
+                if rest.strip():
+                    limit = int(rest) if rest.strip().isdecimal() else 0
+                    if limit < 1:
+                        raise ValueError("use a whole number, like /max 500")
+                    chat.options["max_tokens"] = limit
+                note(f"Reply limit: {chat.options['max_tokens']} tokens")
+            elif command == "/file":
+                for name in shlex.split(rest):
+                    chat.attach(name)
+                    note(f"Attached {name}")
+            else:
+                chat.ask(message)
+        except Exception as error:
+            note(f"Error: {error}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("prompt", nargs="*")
+    parser.add_argument("-f", "--file", action="append", default=[])
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument(
+        "--raw", action="store_true", help="show markdown source, unformatted"
+    )
+    args = parser.parse_args()
+
+    prompt = " ".join(args.prompt)
+    piped = "" if sys.stdin.isatty() else sys.stdin.read()
+    for name in args.file:
+        if not Path(name).expanduser().is_file():
+            parser.error(f"no such file: {name}")
+    if not sys.stdin.isatty() and not (prompt or piped.strip()):
+        parser.error("no prompt given")
+
+    # Keep piped or redirected output as plain markdown.
+    formatted = sys.stdout.isatty() and not args.raw
+    chat = Chat(
+        args.max_tokens,
+        args.temperature,
+        MarkdownOutput if formatted else PlainOutput,
+    )
+    for name in args.file:
+        chat.attach(name)
+    if prompt:
+        if piped.strip():
+            chat.attach_text("stdin", piped)
+        chat.ask(prompt)
+    elif piped.strip():
+        chat.ask(piped)
+    else:
+        interactive(chat)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Error: {error}")
