@@ -34,7 +34,39 @@ mkdir -p ~/.local/bin
 ln -s "$PWD/daddycool" ~/.local/bin/daddycool
 ```
 
-If your shell can't find `daddycool`, add `~/.local/bin` to your `PATH`.
+Then start chatting:
+
+```bash
+daddycool
+```
+
+The first run takes longer while uv installs the dependencies.
+
+If you get `command not found`, add this line to `~/.zshrc` and open a new
+terminal:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Keep the cloned folder where it is, because the command links to it.
+
+### Update
+
+Run this inside the cloned folder:
+
+```bash
+git pull
+```
+
+### Uninstall
+
+```bash
+rm ~/.local/bin/daddycool
+```
+
+Then delete the cloned folder. The model stays in `~/.cache/huggingface/hub`
+until you delete it too.
 
 ## Usage
 
